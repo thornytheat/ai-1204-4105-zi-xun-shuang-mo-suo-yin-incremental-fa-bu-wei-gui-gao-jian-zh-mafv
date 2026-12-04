@@ -83,8 +83,14 @@ def execute_dual_index_merge(
     cache: WatermarkAwareCompactionCache,
     posting_service: TermPostingWriterService,
     quant_service: QuantVectorBucketService,
+    use_cache: bool = True,
 ) -> CompactionOutcome:
-    """Merge dual-index segments, purge taken-down articles, and maintain cache coherence."""
+    """Merge dual-index segments, purge taken-down articles, and maintain cache coherence.
+
+    ``use_cache=False`` bypasses the content-addressed cache for callers that must
+    produce a freshly stamped new segment id (TRAP-57 rollback purification); stale
+    cache entries are still invalidated so coherence is preserved.
+    """
     source_ids = tuple(p.segment_id for p in source_payloads)
     cfg_hash = config.config_hash()
     invalidated = cache.invalidate_stale(
@@ -97,7 +103,7 @@ def execute_dual_index_merge(
         config_hash=cfg_hash,
     )
 
-    cached = cache.get(cache_key)
+    cached = cache.get(cache_key) if use_cache else None
     if cached is not None:
         return CompactionOutcome(
             compacted_segment_id=cached.segment_id,
@@ -142,9 +148,12 @@ def execute_dual_index_merge(
         inverted=merged_inv,
         vectors=merged_vec,
     )
-    cache.put(cache_key, compacted_payload)
+    if use_cache:
+        cache.put(cache_key, compacted_payload)
 
     notes = [f"merged_{len(source_payloads)}_segments"]
+    if not use_cache:
+        notes.append("cache_bypassed_for_dedicated_rollback_segment")
     if purged_ids:
         notes.append(f"physically_purged_{len(purged_ids)}_takedown_articles")
     if invalidated > 0:

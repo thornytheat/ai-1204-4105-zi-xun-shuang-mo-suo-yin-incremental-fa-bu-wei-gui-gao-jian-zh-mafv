@@ -62,6 +62,46 @@ class RollbackViolationError(RollupError):
     http_status = 422
 
 
+class RollbackDualEndDirtyError(RollupError):
+    """Physical inverted/vector ends still contain taken-down articles after purification."""
+
+    error_code = "ROLLBACK_DUAL_END_NOT_CLEAN"
+    http_status = 422
+
+
+class SegmentIdCollisionError(RollupError):
+    """A newly allocated segment id already exists in the catalog or on disk (never overwrite old segments)."""
+
+    error_code = "SEGMENT_ID_COLLISION"
+    http_status = 409
+
+
+class IdempotencyKeyConflictError(RollupError):
+    """Same rollback receipt/idempotency key reused with a different request fingerprint."""
+
+    error_code = "IDEMPOTENCY_KEY_CONFLICT"
+    http_status = 409
+
+
+class RollbackReceiptInProgressError(RollupError):
+    """A receipt with the same idempotency key is currently being produced by another caller."""
+
+    error_code = "ROLLBACK_RECEIPT_IN_PROGRESS"
+    http_status = 409
+
+
+class ReceiptNotFoundError(RollupError):
+    error_code = "RECEIPT_NOT_FOUND"
+    http_status = 404
+
+
+class RollbackPurgeRaceError(RollupError):
+    """Purification kept observing concurrent takedown watermark advances; retries exhausted."""
+
+    error_code = "ROLLBACK_PURGE_RACE_CONFLICT"
+    http_status = 409
+
+
 @dataclass(frozen=True)
 class PolicyConfig:
     service_name: str = "news_vector_rollup"
@@ -83,6 +123,15 @@ class PolicyConfig:
     default_top_k: int = 5
     require_optimistic_lock: bool = True
     enforce_takedown_on_rollback: bool = True
+    # TRAP-57: rollback purification adjudication policy
+    rollback_purification_mode: str = "auto"  # auto | physical_purge | pointer_mask
+    rollback_physical_severities: tuple[str, ...] = field(
+        default_factory=lambda: ("P0", "LEGAL")
+    )
+    rollback_emergency_budget_ms: float = 500.0
+    rollback_tf_distortion_threshold: float = 0.05
+    rollback_max_purge_attempts: int = 3
+    rollback_persist_receipts: bool = True
     raw: dict[str, Any] = field(default_factory=dict)
 
     def config_digest(self) -> str:
@@ -121,6 +170,8 @@ def load_policy(policy_path: str | Path | None = None) -> PolicyConfig:
     comp = data.get("compaction", {})
     fusion = data.get("rank_fusion", {})
     compliance = data.get("compliance", {})
+    rollback = data.get("rollback", {})
+    physical_severities = rollback.get("physical_purge_severities") or ["P0", "LEGAL"]
     return PolicyConfig(
         service_name=str(data.get("service_name", "news_vector_rollup")),
         embedding_dim=int(data.get("embedding_dim", 8)),
@@ -141,6 +192,12 @@ def load_policy(policy_path: str | Path | None = None) -> PolicyConfig:
         default_top_k=int(fusion.get("default_top_k", 5)),
         require_optimistic_lock=bool(compliance.get("require_optimistic_lock", True)),
         enforce_takedown_on_rollback=bool(compliance.get("enforce_takedown_on_rollback", True)),
+        rollback_purification_mode=str(rollback.get("purification_mode", "auto")),
+        rollback_physical_severities=tuple(str(s) for s in physical_severities),
+        rollback_emergency_budget_ms=float(rollback.get("emergency_recovery_budget_ms", 500.0)),
+        rollback_tf_distortion_threshold=float(rollback.get("tf_distortion_threshold", 0.05)),
+        rollback_max_purge_attempts=int(rollback.get("max_purge_attempts", 3)),
+        rollback_persist_receipts=bool(rollback.get("persist_receipts", True)),
         raw=data,
     )
 
@@ -222,6 +279,28 @@ class SegmentStore:
                     summary_json TEXT NOT NULL,
                     created_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS rollback_receipts (
+                    receipt_id TEXT PRIMARY KEY,
+                    idempotency_key TEXT NOT NULL UNIQUE,
+                    status TEXT NOT NULL DEFAULT 'completed',
+                    target_generation_id INTEGER NOT NULL,
+                    rollback_generation_id INTEGER NOT NULL DEFAULT 0,
+                    from_generation_id INTEGER NOT NULL DEFAULT 0,
+                    purification_mode TEXT NOT NULL DEFAULT '',
+                    request_fingerprint TEXT NOT NULL DEFAULT '',
+                    compliance_passed INTEGER NOT NULL DEFAULT 1,
+                    receipt_digest TEXT NOT NULL DEFAULT '',
+                    receipt_json TEXT NOT NULL DEFAULT '{}',
+                    decision_json TEXT NOT NULL DEFAULT '{}',
+                    verification_json TEXT NOT NULL DEFAULT '{}',
+                    error_message TEXT NOT NULL DEFAULT '',
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_rollback_receipts_generation
+                    ON rollback_receipts (rollback_generation_id);
+                CREATE INDEX IF NOT EXISTS idx_rollback_receipts_status
+                    ON rollback_receipts (status);
                 """
             )
             row = conn.execute("SELECT singleton_id FROM control_state WHERE singleton_id = 1").fetchone()
@@ -246,9 +325,20 @@ class SegmentStore:
                 "updated_at": 0.0,
             }
 
-    def write_snapshot(self, segment_id: str, payload: dict[str, Any]) -> tuple[Path, str]:
+    def write_snapshot(
+        self,
+        segment_id: str,
+        payload: dict[str, Any],
+        *,
+        overwrite: bool = True,
+    ) -> tuple[Path, str]:
         checksum = compute_payload_checksum(payload)
         target = self.snapshot_dir / f"{segment_id}.json"
+        if target.exists() and not overwrite:
+            raise SegmentIdCollisionError(
+                f"Refusing to overwrite existing segment snapshot: {target.name}",
+                {"segment_id": segment_id, "snapshot_path": str(target)},
+            )
         serialized = json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2)
         fd, tmp_name = tempfile.mkstemp(prefix=f".{segment_id}.", suffix=".tmp", dir=str(self.snapshot_dir))
         try:
@@ -297,30 +387,51 @@ class SegmentStore:
         doc_count: int,
         config_hash: str,
         payload: dict[str, Any],
+        collision_safe: bool = False,
     ) -> dict[str, Any]:
-        snap_path, checksum = self.write_snapshot(segment_id, payload)
+        """Register a segment.
+
+        ``collision_safe=True`` (used by rollback-purified new segments) never
+        replaces an existing catalog row or snapshot file: a reused id raises
+        :class:`SegmentIdCollisionError` instead of overwriting an old segment.
+        """
+        snap_path, checksum = self.write_snapshot(segment_id, payload, overwrite=not collision_safe)
         now = time.time()
+        sql = (
+            """
+            INSERT INTO segments (
+                segment_id, kind, status, generation_id, takedown_watermark,
+                doc_count, config_hash, snapshot_path, checksum, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+            if collision_safe
+            else """
+            INSERT OR REPLACE INTO segments (
+                segment_id, kind, status, generation_id, takedown_watermark,
+                doc_count, config_hash, snapshot_path, checksum, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """
+        )
+        params = (
+            segment_id,
+            kind,
+            status,
+            generation_id,
+            takedown_watermark,
+            doc_count,
+            config_hash,
+            str(snap_path),
+            checksum,
+            now,
+        )
         with self._lock, self.connect() as conn:
-            conn.execute(
-                """
-                INSERT OR REPLACE INTO segments (
-                    segment_id, kind, status, generation_id, takedown_watermark,
-                    doc_count, config_hash, snapshot_path, checksum, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    segment_id,
-                    kind,
-                    status,
-                    generation_id,
-                    takedown_watermark,
-                    doc_count,
-                    config_hash,
-                    str(snap_path),
-                    checksum,
-                    now,
-                ),
-            )
+            try:
+                conn.execute(sql, params)
+            except sqlite3.IntegrityError as exc:
+                raise SegmentIdCollisionError(
+                    f"Segment id already registered and collision-safe insert rejected: {segment_id}",
+                    {"segment_id": segment_id},
+                ) from exc
         return {
             "segment_id": segment_id,
             "kind": kind,
@@ -333,6 +444,11 @@ class SegmentStore:
             "checksum": checksum,
             "created_at": now,
         }
+
+    def register_new_segment(self, **kwargs: Any) -> dict[str, Any]:
+        """Collision-safe registration for freshly allocated rollback segments."""
+        kwargs["collision_safe"] = True
+        return self.register_segment(**kwargs)
 
     def list_segments(self, status: str | None = None) -> list[dict[str, Any]]:
         with self._lock, self.connect() as conn:
@@ -359,3 +475,26 @@ class SegmentStore:
             except Exception:
                 conn.execute("ROLLBACK;")
                 raise
+
+    def update_segment_status(self, segment_id: str, status: str) -> None:
+        """Flip a single segment's lifecycle status (e.g. quarantine a failed rollback segment)."""
+        with self._lock, self.connect() as conn:
+            conn.execute(
+                "UPDATE segments SET status = ? WHERE segment_id = ?",
+                (status, segment_id),
+            )
+
+    def delete_segment(self, segment_id: str) -> None:
+        """Delete a segment catalog row and its atomic snapshot (used for rollback cleanup only)."""
+        with self._lock, self.connect() as conn:
+            row = conn.execute(
+                "SELECT snapshot_path FROM segments WHERE segment_id = ?",
+                (segment_id,),
+            ).fetchone()
+            conn.execute("DELETE FROM segments WHERE segment_id = ?", (segment_id,))
+        if row is not None:
+            snap_path = Path(row["snapshot_path"])
+            try:
+                snap_path.unlink(missing_ok=True)
+            except OSError:
+                pass

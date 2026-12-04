@@ -12,7 +12,7 @@
 - **合规摘除水位与乐观版本锁 (`takedown_barrier`)**：基于 SQLite WAL 的单调递增合规摘除水位与 `BEGIN IMMEDIATE` 乐观锁校验（TRAP-26），阻断过期写入与过时水位发布。
 - **双索引段合并压缩 (`segment_compactor`)**：合并多份增量倒排/向量段并物理清理违规摘除稿件，内置水位与配置哈希感知缓存失效机制（TRAP-54）。
 - **异构双路混合检索与安全评测 (`dual_index_search`)**：在合并前即可按实时摘除水位屏蔽违规稿件，采用 RRF + 分通道校准融合 BM25 与 INT8 量化余弦得分（TRAP-50），并提供空相关集安全评测指标（TRAP-43）。
-- **代际日志与合规回滚 (`rollup_journal`)**：SQLite WAL 持久化代际指针切换，回滚历史代际时严格校验快照摘要并保留最新合规摘除水位，签发可审计回滚校验单。
+- **代际日志与合规回滚 (`rollup_journal`)**：SQLite WAL 持久化代际指针切换，回滚历史代际时严格校验快照摘要并保留最新合规摘除水位，签发可审计回滚校验单。TRAP-57 回滚与核验入口由系统裁定 `pointer_mask`（水位在线遮蔽、毫秒恢复但磁盘残留）或 `physical_purge`（碰撞安全新段物理净化、双端验净、并发新摘除中止重试），校验单落 `rollback_receipts` 表可回读，同单号重试幂等。
 
 ## 快速运行
 
@@ -56,8 +56,13 @@ curl -s http://127.0.0.1:18205/routes
 | `POST` | `/api/ingest` | 增量写入突发新闻微批并生成倒排 + 量化向量分段 |
 | `POST` | `/api/takedown` | 记录违规稿件并推进合规摘除水位 |
 | `POST` | `/api/compact` | 合并活跃分段、物理清理已摘除稿件并刷新缓存 |
-| `POST` | `/api/rollback` | 回滚活跃指针至历史代际并输出签名合规校验单 |
+| `POST` | `/api/rollback` | 回滚活跃指针至历史代际；支持 TRAP-57 核验入口参数（`mode`/`idempotency_key`/`receipt_id`/`urgency`/`recovery_budget_ms` 等），返回含裁定依据与双端验净报告的签名校验单 |
+| `POST` | `/api/rollback/verify` | 回滚与核验专用入口：系统裁定净化模式、物理净化新段、双端验净、校验单落库 |
+| `GET` | `/api/rollback/receipts` | 列出已落库的合规回滚校验单 |
+| `GET` | `/api/rollback/receipts/{receipt_id}` | 按校验单号或幂等键回读校验单（可跨进程） |
 | `POST` | `/api/query` | 执行 BM25 + INT8 余弦融合检索与可选评测计算 |
+
+`POST /api/rollback` 与 `/api/rollback/verify` 均接受可选请求头 `Idempotency-Key`；同键同请求重试返回同一张校验单（`idempotent_replay=true`，不新增代际/段）。CLI 对应 `python -m news_vector_rollup.cli rollback --generation-id <g> --mode auto --idempotency-key <key>` 与 `... receipts --id <receipt_id_or_key>`。
 
 ## 文档索引
 

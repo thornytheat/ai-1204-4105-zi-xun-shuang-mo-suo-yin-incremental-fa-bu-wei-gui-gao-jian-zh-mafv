@@ -65,6 +65,7 @@ class SegmentCompactorService:
         *,
         target_segment_id: str | None = None,
         config_override: CompactionConfig | None = None,
+        use_cache: bool = True,
     ) -> CompactionOutcome:
         if not source_segment_ids:
             raise ValidationError("At least one source segment is required for compaction")
@@ -88,6 +89,7 @@ class SegmentCompactorService:
             cache=self.cache,
             posting_service=self.posting_service,
             quant_service=self.quant_service,
+            use_cache=use_cache,
         )
 
     def cache_stats(self) -> dict[str, int]:

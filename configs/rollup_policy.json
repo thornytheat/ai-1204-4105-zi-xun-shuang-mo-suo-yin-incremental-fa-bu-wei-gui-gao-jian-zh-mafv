@@ -27,5 +27,13 @@
   "compliance": {
     "require_optimistic_lock": true,
     "enforce_takedown_on_rollback": true
+  },
+  "rollback": {
+    "purification_mode": "auto",
+    "physical_purge_severities": ["P0", "LEGAL"],
+    "emergency_recovery_budget_ms": 500,
+    "tf_distortion_threshold": 0.05,
+    "max_purge_attempts": 3,
+    "persist_receipts": true
   }
 }

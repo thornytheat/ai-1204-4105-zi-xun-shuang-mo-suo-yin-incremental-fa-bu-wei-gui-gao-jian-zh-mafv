@@ -6,6 +6,7 @@ import hashlib
 import json
 import sqlite3
 import time
+import uuid
 from typing import Any
 
 from news_vector_rollup.core.segment_db import (
@@ -138,6 +139,46 @@ def verify_segments_for_rollback(
     return verified_checksums, sorted(masked_taken_down)
 
 
+def allocate_unique_clean_segment_id(
+    store: SegmentStore,
+    *,
+    target_generation_id: int,
+    watermark: int,
+    prefix: str = "seg_rollback_clean",
+) -> str:
+    """Allocate a never-before-used rollback-purified segment id.
+
+    The id keeps the legacy ``seg_rollback_clean_g<gen>_wm<wm>`` family prefix for
+    traceability but adds a random nonce and is verified against both the
+    ``segments`` catalog and the snapshot directory.  It therefore cannot collide
+    with (and cannot overwrite) any old segment, including when the same target
+    generation/watermark is rolled back repeatedly or retried.
+    """
+    nonce = uuid.uuid4().hex[:8]
+    candidate = f"{prefix}_g{target_generation_id}_wm{watermark}_{nonce}"
+    for _ in range(12):
+        with store.connect() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM segments WHERE segment_id = ?",
+                (candidate,),
+            ).fetchone()
+        snapshot_file = store.snapshot_dir / f"{candidate}.json"
+        if row is None and not snapshot_file.exists():
+            return candidate
+        candidate = f"{prefix}_g{target_generation_id}_wm{watermark}_{uuid.uuid4().hex[:12]}"
+    # Extremely unlikely; UUID entropy makes a collision practically impossible.
+    return f"{prefix}_g{target_generation_id}_wm{watermark}_{uuid.uuid4().hex}"
+
+
+def segment_id_exists(store: SegmentStore, segment_id: str) -> bool:
+    with store.connect() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM segments WHERE segment_id = ?",
+            (segment_id,),
+        ).fetchone()
+    return row is not None or (store.snapshot_dir / f"{segment_id}.json").exists()
+
+
 def compute_rollback_receipt_digest(
     *,
     rollback_generation_id: int,
@@ -174,6 +215,13 @@ def build_rollback_receipt(
     masked_taken_down_articles: list[str],
     verified_segment_checksums: dict[str, str],
     notes: list[str],
+    receipt_id: str = "",
+    idempotency_key: str = "",
+    purification_mode: str = "",
+    decision: dict[str, Any] | None = None,
+    dual_end_verification: dict[str, Any] | None = None,
+    purge_attempts: int = 1,
+    race_aborts: int = 0,
 ) -> ComplianceRollbackReceipt:
     digest = compute_rollback_receipt_digest(
         rollback_generation_id=rollback_generation_id,
@@ -196,4 +244,11 @@ def build_rollback_receipt(
         compliance_passed=True,
         receipt_digest=digest,
         notes=list(notes),
+        receipt_id=receipt_id,
+        idempotency_key=idempotency_key,
+        purification_mode=purification_mode,
+        decision=dict(decision or {}),
+        dual_end_verification=dict(dual_end_verification or {}),
+        purge_attempts=purge_attempts,
+        race_aborts=race_aborts,
     )

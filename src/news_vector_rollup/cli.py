@@ -21,6 +21,7 @@ from news_vector_rollup.core.segment_db import (
 from news_vector_rollup.dual_index_search.contracts import DualSearchQuery, FusionConfig
 from news_vector_rollup.dual_index_search.service import DualIndexSearchService
 from news_vector_rollup.quant_vector_bucket.service import QuantVectorBucketService
+from news_vector_rollup.rollup_journal.contracts import RollbackVerificationRequest
 from news_vector_rollup.rollup_journal.service import RollupJournalService
 from news_vector_rollup.segment_compactor.contracts import (
     CompactionConfig,
@@ -86,6 +87,7 @@ class RollupRuntime:
             store=self.store,
             barrier_service=self.barrier,
             compactor_service=self.compactor,
+            policy=self.policy,
         )
 
     def publish_batch(
@@ -180,6 +182,14 @@ class RollupRuntime:
             "cache_stats": self.compactor.cache_stats(),
         }
 
+    def submit_rollback_verification(self, request: RollbackVerificationRequest) -> dict[str, Any]:
+        """Runtime facade for the TRAP-57 rollback-and-verification entry."""
+        return self.journal.submit_rollback_verification(request).to_dict()
+
+    def rollback_and_verify(self, target_generation_id: int, **kwargs: Any) -> dict[str, Any]:
+        """Runtime keyword facade returning the receipt envelope dict."""
+        return self.journal.rollback_and_verify(target_generation_id, **kwargs).to_dict()
+
 
 def _default_sample_dir() -> Path:
     return Path(__file__).resolve().parents[2] / "sample_data"
@@ -216,6 +226,28 @@ def run_demo_scenario(sample_dir: Path | None = None) -> dict[str, Any]:
         rollback_receipt = runtime.journal.rollback_to_generation(pre_compact_gen).to_dict()
         search_after_rollback = runtime.search.search(q0).to_dict()
 
+        # TRAP-57: the rollback-and-verification entry adjudicates purification mode,
+        # persists the signed form, verifies both index ends, and replays idempotently.
+        verified_request = RollbackVerificationRequest(
+            target_generation_id=pre_compact_gen,
+            idempotency_key="demo-rollback-receipt-0001",
+            mode="auto",
+            operator_id="demo-operator",
+            reason="demo_verified_generational_rollback",
+        )
+        verified_receipt = runtime.journal.submit_rollback_verification(verified_request)
+        replay_receipt = runtime.journal.submit_rollback_verification(
+            RollbackVerificationRequest(
+                target_generation_id=pre_compact_gen,
+                idempotency_key="demo-rollback-receipt-0001",
+                mode="auto",
+                operator_id="demo-operator",
+                reason="demo_verified_generational_rollback",
+            )
+        )
+        readback_receipt = runtime.journal.get_rollback_receipt(verified_receipt.receipt_id)
+        generations_after_verified = len(runtime.journal.get_overview().generations)
+
         return {
             "scenario": "demo",
             "status": "ok",
@@ -235,6 +267,16 @@ def run_demo_scenario(sample_dir: Path | None = None) -> dict[str, Any]:
             "rumor_visible_after_rollback": any(
                 h["article_id"] == "news-20261204-003" for h in search_after_rollback["hits"]
             ),
+            "verified_rollback": {
+                "receipt": verified_receipt.to_dict(),
+                "replay_receipt_digest_equal": replay_receipt.receipt_digest
+                == verified_receipt.receipt_digest,
+                "replay_idempotent_flag": replay_receipt.idempotent_replay,
+                "readback_digest_equal": readback_receipt.receipt_digest
+                == verified_receipt.receipt_digest,
+                "generations_after_verified_entry": generations_after_verified,
+                "receipt_list_count": len(runtime.journal.list_rollback_receipts()),
+            },
             "journal_overview": runtime.journal.get_overview().to_dict(),
         }
 
@@ -336,8 +378,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_rb = sub.add_parser("rollback", help="Roll back active pointer to a target generation")
     p_rb.add_argument("--generation-id", type=int, required=True)
-    p_rb.add_argument("--sanitize", action="store_true")
+    p_rb.add_argument("--sanitize", action="store_true", help="Legacy flag: physically purge during rollback")
+    p_rb.add_argument(
+        "--mode",
+        choices=["auto", "pointer_mask", "physical_purge", "pointer_switch"],
+        default="auto",
+        help="Purification mode adjudicated by the verified entry (default: auto)",
+    )
+    p_rb.add_argument("--idempotency-key", help="Same-form retry token; retries replay the persisted receipt")
+    p_rb.add_argument("--receipt-id", help="Client-supplied compliance rollback receipt number")
+    p_rb.add_argument("--urgency", choices=["normal", "emergency"], default="normal")
+    p_rb.add_argument("--recovery-budget-ms", type=float, default=None)
+    p_rb.add_argument("--require-physical-purge", action="store_true")
+    p_rb.add_argument("--max-purge-attempts", type=int, default=None)
     p_rb.add_argument("--expected-lock-version", type=int)
+
+    p_rc = sub.add_parser("receipts", help="List or read back persisted compliance rollback receipts")
+    p_rc.add_argument("--id", dest="receipt_id", default=None, help="Receipt id or idempotency key to read back")
+    p_rc.add_argument("--limit", type=int, default=100)
 
     p_q = sub.add_parser("query", help="Execute hybrid BM25 + INT8 cosine search")
     p_q.add_argument("--text", default="")
@@ -360,9 +418,14 @@ def main(argv: list[str] | None = None) -> int:
             runtime = _runtime_from_args(args)
             input_path = Path(args.input)
             raw_text = input_path.read_text(encoding="utf-8").strip()
+            records: list[dict[str, Any]]
             if raw_text.startswith("[") or raw_text.startswith("{"):
-                parsed = json.loads(raw_text)
-                records = parsed if isinstance(parsed, list) else parsed.get("articles", [parsed])
+                try:
+                    parsed = json.loads(raw_text)
+                    records = parsed if isinstance(parsed, list) else parsed.get("articles", [parsed])
+                except json.JSONDecodeError:
+                    # JSONL stream: one JSON object per line despite the leading '{'.
+                    records = runtime.intake.load_jsonl_file(input_path)
             else:
                 records = runtime.intake.load_jsonl_file(input_path)
             result = runtime.publish_batch(
@@ -388,12 +451,31 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "rollback":
             runtime = _runtime_from_args(args)
-            receipt = runtime.journal.rollback_to_generation(
-                args.generation_id,
+            mode = args.mode
+            if args.sanitize and mode == "auto":
+                mode = "physical_purge"
+            request = RollbackVerificationRequest(
+                target_generation_id=args.generation_id,
+                idempotency_key=args.idempotency_key,
+                receipt_id=args.receipt_id,
+                mode=mode,
+                urgency=args.urgency,
+                recovery_budget_ms=args.recovery_budget_ms,
+                require_physical_purge=args.require_physical_purge,
                 expected_lock_version=args.expected_lock_version,
+                max_purge_attempts=args.max_purge_attempts,
                 sanitize_with_compaction=args.sanitize,
             )
+            receipt = runtime.journal.submit_rollback_verification(request)
             result = receipt.to_dict()
+        elif args.command == "receipts":
+            runtime = _runtime_from_args(args)
+            if args.receipt_id:
+                result = runtime.journal.get_rollback_receipt(args.receipt_id).to_dict()
+            else:
+                result = {
+                    "receipts": runtime.journal.list_rollback_receipts(limit=args.limit),
+                }
         elif args.command == "query":
             runtime = _runtime_from_args(args)
             qvec = json.loads(args.vector) if args.vector else None

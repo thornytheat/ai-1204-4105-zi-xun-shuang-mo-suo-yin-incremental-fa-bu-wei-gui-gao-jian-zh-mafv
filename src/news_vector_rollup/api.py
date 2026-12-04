@@ -13,6 +13,7 @@ from urllib.parse import urlparse
 from news_vector_rollup.cli import RollupRuntime
 from news_vector_rollup.core.segment_db import RollupError, ValidationError
 from news_vector_rollup.dual_index_search.contracts import DualSearchQuery
+from news_vector_rollup.rollup_journal.contracts import RollbackVerificationRequest
 
 API_ROUTES: list[dict[str, str]] = [
     {"method": "GET", "path": "/healthz", "summary": "Liveness and current watermark status"},
@@ -21,7 +22,10 @@ API_ROUTES: list[dict[str, str]] = [
     {"method": "POST", "path": "/api/ingest", "summary": "Ingest breaking news batch as incremental segment"},
     {"method": "POST", "path": "/api/takedown", "summary": "Record immediate compliance takedown barrier"},
     {"method": "POST", "path": "/api/compact", "summary": "Compact active segments and purge taken-down items"},
-    {"method": "POST", "path": "/api/rollback", "summary": "Roll back active generation with compliance receipt"},
+    {"method": "POST", "path": "/api/rollback", "summary": "Adjudicated generational rollback with persisted compliance receipt"},
+    {"method": "POST", "path": "/api/rollback/verify", "summary": "Rollback-and-verification entry: mode ruling, dual-end clean proof, idempotent receipt"},
+    {"method": "GET", "path": "/api/rollback/receipts", "summary": "List persisted compliance rollback verification forms"},
+    {"method": "GET", "path": "/api/rollback/receipts/{receipt_id}", "summary": "Read back one rollback receipt by receipt id or idempotency key"},
     {"method": "POST", "path": "/api/query", "summary": "Execute BM25 + INT8 quantized cosine fused search"},
 ]
 
@@ -43,10 +47,12 @@ def serve_request(
     method: str,
     raw_path: str,
     body_bytes: bytes = b"",
+    headers: dict[str, str] | None = None,
 ) -> tuple[int, dict[str, Any]]:
     """Pure request dispatcher used by both ThreadingHTTPServer and unit tests."""
     path = urlparse(raw_path).path.rstrip("/") or "/"
     verb = method.upper()
+    request_headers = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
 
     try:
         if verb == "GET" and path == "/healthz":
@@ -109,15 +115,43 @@ def serve_request(
             )
             return HTTPStatus.OK.value, result
 
-        if verb == "POST" and path == "/api/rollback":
+        if verb == "GET" and path == "/api/rollback/receipts":
+            limit = 100
+            query = urlparse(raw_path).query
+            if query:
+                from urllib.parse import parse_qs
+
+                params = parse_qs(query)
+                if "limit" in params:
+                    try:
+                        limit = int(params["limit"][0])
+                    except (TypeError, ValueError):
+                        raise ValidationError("'limit' must be an integer")
+            receipts = runtime.journal.list_rollback_receipts(limit=limit)
+            return HTTPStatus.OK.value, {
+                "receipts": receipts,
+                "count": len(receipts),
+            }
+
+        if verb == "GET" and path.startswith("/api/rollback/receipts/"):
+            receipt_key = path[len("/api/rollback/receipts/") :].strip("/")
+            if not receipt_key:
+                raise ValidationError("Receipt id is required in /api/rollback/receipts/{id}")
+            from urllib.parse import unquote
+
+            receipt = runtime.journal.get_rollback_receipt(unquote(receipt_key))
+            return HTTPStatus.OK.value, receipt.to_dict()
+
+        if verb == "POST" and path in {"/api/rollback", "/api/rollback/verify"}:
             payload = _parse_json_body(body_bytes)
-            if "generation_id" not in payload:
+            if "generation_id" not in payload and "target_generation_id" not in payload:
                 raise ValidationError("'generation_id' is required for rollback")
-            receipt = runtime.journal.rollback_to_generation(
-                target_generation_id=int(payload["generation_id"]),
-                expected_lock_version=payload.get("expected_lock_version"),
-                sanitize_with_compaction=bool(payload.get("sanitize_with_compaction", False)),
-            )
+            if not payload.get("idempotency_key") and not payload.get("receipt_id"):
+                header_key = request_headers.get("idempotency-key")
+                if header_key:
+                    payload["idempotency_key"] = header_key
+            request = RollbackVerificationRequest.from_dict(payload)
+            receipt = runtime.journal.submit_rollback_verification(request)
             return HTTPStatus.OK.value, receipt.to_dict()
 
         if verb == "POST" and path == "/api/query":
@@ -155,7 +189,8 @@ def create_server(
         def _dispatch(self, method: str) -> None:
             length = int(self.headers.get("Content-Length", "0") or "0")
             body = self.rfile.read(length) if length > 0 else b""
-            status, payload = serve_request(runtime, method, self.path, body)
+            headers = {key: value for key, value in self.headers.items()}
+            status, payload = serve_request(runtime, method, self.path, body, headers)
             encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
